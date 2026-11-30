@@ -39,6 +39,19 @@ class RaindropProvider : MainAPI() {
     override var lang = "en"
     override val supportedTypes = setOf(TvType.Others)
 
+    // ---------- Excluded bookmarks ----------
+
+    // Bookmarks tagged "xsync" (automated sync and imported X videos) belong to the Raindrop Feed
+    // plugin. Every list, search and tag count here leaves them out.
+    private val excludedTag = "xsync"
+    private val excludeSearch = "-#$excludedTag"
+
+    // Raindrop "search" parameter: the given query (if any) plus the exclusion.
+    private fun searchParam(query: String? = null): String {
+        val full = if (query.isNullOrBlank()) excludeSearch else "$query $excludeSearch"
+        return "&search=" + URLEncoder.encode(full, "UTF-8")
+    }
+
     // ---------- Shelf layout ----------
 
     // Recent and Random keep their original sizes. CloudStream loads the next page when the
@@ -59,8 +72,8 @@ class RaindropProvider : MainAPI() {
     private val tagPoolTtlMs = 60L * 60L * 1000L
     private val tagRotationMs = 6L * 60L * 60L * 1000L
 
-    private val tagPoolKey = "tag_pool_json"
-    private val tagPoolTsKey = "tag_pool_ts"
+    private val tagPoolKey = "tag_pool_json_noxsync"
+    private val tagPoolTsKey = "tag_pool_ts_noxsync"
     private val tagSelectionKey = "tag_selection_json"
     private val tagSelectionBucketKey = "tag_selection_bucket"
 
@@ -160,7 +173,8 @@ class RaindropProvider : MainAPI() {
         val count: Int
     )
 
-    data class RaindropTagsResponse(val items: List<RaindropTag>)
+    // Shape of /filters: only the tag counts are needed.
+    data class RaindropFiltersResponse(val tags: List<RaindropTag>?)
 
     data class VxMedia(val type: String?, val url: String?, val thumbnail_url: String?)
     data class VxTweet(
@@ -592,7 +606,7 @@ class RaindropProvider : MainAPI() {
         perPage: Int,
         pageIndex: Int = 0
     ): List<RaindropItem> {
-        val q = searchQuery?.let { "&search=" + URLEncoder.encode(it, "UTF-8") } ?: ""
+        val q = searchParam(searchQuery)
         return app.get(
             "$mainUrl/rest/v1/raindrops/0?sort=-created&perpage=$perPage&page=$pageIndex$q",
             headers = authHeaders()
@@ -613,7 +627,8 @@ class RaindropProvider : MainAPI() {
 
     private suspend fun buildRandomPool(): List<RaindropItem> = coroutineScope {
         val pageSize = 50 // Raindrop's maximum per request
-        val total = app.get("$mainUrl/rest/v1/raindrops/0?perpage=1", headers = authHeaders())
+        val q = searchParam()
+        val total = app.get("$mainUrl/rest/v1/raindrops/0?perpage=1$q", headers = authHeaders())
             .parsedSafe<RaindropListResponse>()?.count ?: 0
         if (total == 0) return@coroutineScope emptyList()
 
@@ -629,7 +644,7 @@ class RaindropProvider : MainAPI() {
         pages.map { p ->
             async {
                 val items = app.get(
-                    "$mainUrl/rest/v1/raindrops/0?sort=-created&perpage=$pageSize&page=$p",
+                    "$mainUrl/rest/v1/raindrops/0?sort=-created&perpage=$pageSize&page=$p$q",
                     headers = authHeaders()
                 ).parsedSafe<RaindropListResponse>()?.items ?: emptyList()
                 // Position in the newest-first list; drop anything inside the Recently Added range.
@@ -672,14 +687,16 @@ class RaindropProvider : MainAPI() {
         if (readTagPool().isNotEmpty() && age < tagPoolTtlMs) return
 
         val res = try {
-            app.get("$mainUrl/rest/v1/tags/0", headers = authHeaders())
-                .parsedSafe<RaindropTagsResponse>()
+            // /filters (unlike /tags) accepts a search, so tags are counted without xsync videos.
+            // An account tag only gets a shelf if it has enough bookmarks of its own.
+            app.get("$mainUrl/rest/v1/filters/0?tagsSort=-count${searchParam()}", headers = authHeaders())
+                .parsedSafe<RaindropFiltersResponse>()
         } catch (e: Exception) {
             null
         } ?: return
 
-        val names = res.items
-            .filter { it.count >= tagMinCount && it.id.isNotBlank() }
+        val names = res.tags.orEmpty()
+            .filter { it.count >= tagMinCount && it.id.isNotBlank() && it.id != excludedTag }
             .sortedByDescending { it.count }
             .map { it.id }
             .take(tagPoolMax)
