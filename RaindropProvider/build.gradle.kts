@@ -1,4 +1,4 @@
-version = 1
+version = 2
 
 cloudstream {
     description = "Browse and play your Raindrop.io video bookmarks"
