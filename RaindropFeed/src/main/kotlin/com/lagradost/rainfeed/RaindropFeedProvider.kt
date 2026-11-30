@@ -24,8 +24,9 @@ import org.json.JSONObject
  * Backup: if a bookmark has no stored video link, loadLinks asks vxtwitter, then FxTwitter,
  * for that one tweet. One request per tap, so no rate-limit problem.
  *
- * Home page: "Priority Latest", "Latest", then 5 random priority accounts and 5 random
- * other accounts. The random picks stay the same for 6 hours, then change.
+ * Home page: "Priority Latest", "Latest" (everything that is not priority), then 5 random
+ * priority accounts and 5 random other accounts. The random picks stay the same for 6 hours,
+ * then change.
  */
 class RaindropFeedProvider : MainAPI() {
     override var mainUrl = "https://api.raindrop.io"
@@ -153,10 +154,11 @@ class RaindropFeedProvider : MainAPI() {
         if (page == 1) refreshAccountsIfStale()
         val data = request.data
         val search = when {
-            data == "priority" -> "#$priorityTag"
+            data == "priority" -> "#$syncTag #$priorityTag"
             // "#xsync" too, so older hand-saved bookmarks that share the account tag stay out.
             data.startsWith("acct:") -> "#$syncTag #${data.removePrefix("acct:")}"
-            else -> "#$syncTag"
+            // "Latest" leaves out priority videos, so the two shelves never share a video.
+            else -> "#$syncTag -#$priorityTag"
         }
         val items = fetch(search, page - 1, pageSize)
         return newHomePageResponse(
