@@ -1,4 +1,4 @@
-version = 4
+version = 5
 
 cloudstream {
     description = "Per-account video shelves, fed by the X-to-Raindrop sync job (v2)"
