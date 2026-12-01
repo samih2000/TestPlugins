@@ -11,9 +11,11 @@ import org.json.JSONObject
 const val FEED_TOKEN_KEY = "feed_raindrop_token"
 const val FEED_CONFIG_KEY = "feed_config_json"
 const val FEED_CONFIG_TS_KEY = "feed_config_ts"
+const val FEED_RANDOM_KEY = "feed_random_set"
 private const val FEED_PREFS = "raindrop_feed_settings"
 
 // The one and only account list, shared with the daily sync job.
+// The repo's default branch is "master" (not "main").
 const val ACCOUNTS_URL =
     "https://raw.githubusercontent.com/samih2000/TestPlugins/master/tools/xsync/accounts.json"
 
