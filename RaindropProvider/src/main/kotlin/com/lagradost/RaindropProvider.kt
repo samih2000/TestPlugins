@@ -32,6 +32,32 @@ import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 
+// ---------- Video data saved inside the bookmark ----------
+// "Save on play": the first time a video is played, its direct video link goes into the
+// bookmark's Note and its thumbnail into the Cover. The sync job stores the same things.
+
+// First Note line that is a real X video link (a t.co or other link does not count).
+internal fun storedVideoUrl(note: String?): String? = note
+    ?.lines()
+    ?.map { it.trim() }
+    ?.firstOrNull {
+        it.startsWith("https://video.twimg.com/") || it.startsWith("http://video.twimg.com/")
+    }
+
+// Adds the video link on its own line. Anything already in the Note stays untouched.
+internal fun noteWithVideo(note: String?, videoUrl: String): String {
+    val existing = note?.trimEnd().orEmpty()
+    return when {
+        existing.isEmpty() -> videoUrl
+        existing.contains(videoUrl) -> existing
+        else -> existing + "\n" + videoUrl
+    }
+}
+
+// X video thumbnails (not the "Not found" screenshots Raindrop makes of X's error pages).
+internal fun isTwimgThumb(url: String?): Boolean =
+    !url.isNullOrBlank() && url.startsWith("https://pbs.twimg.com/") && url.contains("_thumb/")
+
 class RaindropProvider : MainAPI() {
     override var mainUrl = "https://api.raindrop.io"
     override var name = "Raindrop Videos"
@@ -160,7 +186,8 @@ class RaindropProvider : MainAPI() {
         val link: String,
         val cover: String?,
         val type: String?,
-        val tags: List<String>?
+        val tags: List<String>?,
+        val note: String? = null
     )
 
     data class RaindropListResponse(
@@ -554,14 +581,22 @@ class RaindropProvider : MainAPI() {
     private fun posterFor(link: String, tweet: VxTweet?, cover: String?): String? {
         val thumb = tweet?.media_extended?.firstOrNull()?.thumbnail_url?.takeIf { it.isNotBlank() }
         if (thumb != null) return thumb
+        // A thumbnail saved in the bookmark by "save on play".
+        if (isTwimgThumb(cover)) return cover
         return if (tweetRegex.containsMatchIn(link)) null else cover?.takeIf { it.isNotBlank() }
     }
 
     private suspend fun RaindropItem.toSearchResponse(provider: MainAPI): SearchResponse {
         // Don't let one slow tweet hold up the whole shelf. If it times out, the lookup keeps
         // running in the background and the result is cached for the next load.
-        val tweet = withTimeoutOrNull(tileFetchTimeoutMs) { fetchTweetMedia(link) }
-        if (tweet == null) {
+        // A thumbnail saved by "save on play" means no lookup at all (a cached tweet only gives the title).
+        val savedCover = isTwimgThumb(cover)
+        val tweet = if (savedCover) {
+            tweetIdOf(link)?.let { readCachedTweet(it) }
+        } else {
+            withTimeoutOrNull(tileFetchTimeoutMs) { fetchTweetMedia(link) }
+        }
+        if (tweet == null && !savedCover) {
             val id = tweetIdOf(link)
             if (id != null && inFlight.containsKey(id)) {
                 lastFailure = "lookups slower than ${tileFetchTimeoutMs / 1000}s"
@@ -828,7 +863,7 @@ class RaindropProvider : MainAPI() {
                         gate.withPermit {
                             val now = System.currentTimeMillis()
                             val bothBlocked = now < vxBlockedUntil && now < fxBlockedUntil
-                            if (!bothBlocked && tweetIdOf(item.link) != null) {
+                            if (!bothBlocked && tweetIdOf(item.link) != null && !isTwimgThumb(item.cover)) {
                                 // Cached tweets return instantly; only cold ones touch the network.
                                 withTimeoutOrNull(tileFetchTimeoutMs) { fetchTweetMedia(item.link) }
                                 delay(prewarmDelayMs)
@@ -915,7 +950,13 @@ class RaindropProvider : MainAPI() {
 
     override suspend fun load(url: String): LoadResponse {
         val item = findRaindropItem(url)
-        val tweet = fetchTweetMedia(url)
+        // Video link and thumbnail already saved in the bookmark: no lookup on X needed.
+        val savedInBookmark = isTwimgThumb(item?.cover) && storedVideoUrl(item?.note) != null
+        val tweet = if (savedInBookmark) {
+            tweetIdOf(url)?.let { readCachedTweet(it) }
+        } else {
+            fetchTweetMedia(url)
+        }
 
         val poster = posterFor(url, tweet, item?.cover)
 
@@ -931,15 +972,119 @@ class RaindropProvider : MainAPI() {
         }
     }
 
+    // ---------- Save on play ----------
+
+    // Tweet ids whose video link and thumbnail are already saved in the bookmark. Kept so a
+    // bookmark is written at most once: about two Raindrop requests per bookmark, ever.
+    private val savedPrefsName = "raindrop_saved_videos"
+    private val saveBackoffMs = 10L * 60L * 1000L
+    private val saving = ConcurrentHashMap.newKeySet<String>()
+
+    @Volatile
+    private var saveBlockedUntil = 0L
+
+    private fun savedPrefs() =
+        com.lagradost.cloudstream3.CloudStreamApp.context
+            ?.getSharedPreferences(savedPrefsName, Context.MODE_PRIVATE)
+
+    private fun isMarkedSaved(tweetId: String): Boolean = savedPrefs()?.contains(tweetId) == true
+
+    private fun markSaved(tweetId: String) {
+        try {
+            savedPrefs()?.edit()?.putBoolean(tweetId, true)?.apply()
+        } catch (e: Exception) {
+            // best effort
+        }
+    }
+
+    // Plain HTTP PUT, returns the status code.
+    private fun putJson(url: String, token: String, json: String): Int {
+        val conn = java.net.URI(url).toURL().openConnection() as java.net.HttpURLConnection
+        try {
+            conn.requestMethod = "PUT"
+            conn.connectTimeout = 8000
+            conn.readTimeout = 8000
+            conn.doOutput = true
+            conn.setRequestProperty("Authorization", "Bearer $token")
+            conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            conn.outputStream.use { it.write(json.toByteArray(Charsets.UTF_8)) }
+            return conn.responseCode
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    // Writes the video link (added to the Note on a new line, nothing of yours is replaced)
+    // and the thumbnail (Cover) into the bookmark. One try; after any failure it pauses for a
+    // while so Raindrop is never hammered.
+    private suspend fun saveToBookmark(
+        tweetId: String,
+        link: String,
+        videoUrl: String,
+        thumb: String?,
+        known: RaindropItem?
+    ) {
+        if (System.currentTimeMillis() < saveBlockedUntil) return
+        if (!saving.add(tweetId)) return
+        try {
+            val item = known ?: findRaindropItem(link) ?: return
+            if (tweetIdOf(item.link) != tweetId) return
+
+            val fields = LinkedHashMap<String, String>()
+            if (storedVideoUrl(item.note) == null) {
+                val newNote = noteWithVideo(item.note, videoUrl)
+                if (newNote != item.note.orEmpty()) fields["note"] = newNote
+            }
+            if (!thumb.isNullOrBlank() && !isTwimgThumb(item.cover)) fields["cover"] = thumb
+            if (fields.isEmpty()) {
+                markSaved(tweetId)
+                return
+            }
+
+            val code = putJson(
+                "$mainUrl/rest/v1/raindrop/${item.id}",
+                raindropToken,
+                mapper.writeValueAsString(fields)
+            )
+            if (code == 200) markSaved(tweetId)
+            else saveBlockedUntil = System.currentTimeMillis() + saveBackoffMs
+        } catch (e: Exception) {
+            saveBlockedUntil = System.currentTimeMillis() + saveBackoffMs
+        } finally {
+            saving.remove(tweetId)
+        }
+    }
+
     override suspend fun loadLinks(
         data: String,
         isCasting: Boolean,
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        val media = fetchTweetMedia(data)?.media_extended?.firstOrNull { !it.url.isNullOrBlank() }
-            ?: return false
-        val videoUrl = media.url ?: return false
+        val tweetId = tweetIdOf(data)
+
+        // 1. Already looked up on this phone: no network, no Raindrop request.
+        var media: VxMedia? = tweetId?.let { readCachedTweet(it) }
+            ?.media_extended?.firstOrNull { !it.url.isNullOrBlank() }
+
+        // 2. Otherwise, was the video link saved in the bookmark's Note earlier?
+        var item: RaindropItem? = null
+        var fromNote = false
+        if (media == null) {
+            item = findRaindropItem(data)
+            val saved = storedVideoUrl(item?.note)
+            if (saved != null) {
+                media = VxMedia("video", saved, item?.cover?.takeIf { isTwimgThumb(it) })
+                fromNote = true
+            }
+        }
+
+        // 3. Last: ask vxtwitter / FxTwitter / X.
+        if (media == null) {
+            media = fetchTweetMedia(data)?.media_extended?.firstOrNull { !it.url.isNullOrBlank() }
+        }
+        val videoUrl = media?.url ?: return false
+        val thumb = media?.thumbnail_url
 
         callback.invoke(
             newExtractorLink(
@@ -952,6 +1097,16 @@ class RaindropProvider : MainAPI() {
                 this.type = ExtractorLinkType.VIDEO
             }
         )
+
+        // Save once per bookmark, in the background, so playback never waits for it.
+        if (tweetId != null && raindropToken.isNotBlank() && !isMarkedSaved(tweetId)) {
+            if (fromNote) {
+                markSaved(tweetId)
+            } else {
+                val known = item
+                fetchScope.launch { saveToBookmark(tweetId, data, videoUrl, thumb, known) }
+            }
+        }
         return true
     }
 }
