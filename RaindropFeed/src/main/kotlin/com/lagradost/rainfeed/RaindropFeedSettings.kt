@@ -12,6 +12,9 @@ const val FEED_TOKEN_KEY = "feed_raindrop_token"
 const val FEED_CONFIG_KEY = "feed_config_json"
 const val FEED_CONFIG_TS_KEY = "feed_config_ts"
 const val FEED_RANDOM_KEY = "feed_random_set"
+const val FEED_IMPORTED_KEY = "feed_imported_set"
+const val FEED_TAGS_KEY = "feed_tag_counts"
+const val FEED_TAGS_TS_KEY = "feed_tag_counts_ts"
 private const val FEED_PREFS = "raindrop_feed_settings"
 
 // The one and only account list, shared with the daily sync job.
@@ -43,6 +46,30 @@ fun feedAccounts(context: Context): List<String> {
     return namesFromConfig(context, "accounts").filter { it.lowercase() !in priority }
 }
 
+// Imported accounts: every account tag on the xsync bookmarks that is not in accounts.json,
+// with its video count. New imports show up here by themselves.
+fun feedImported(context: Context): List<Pair<String, Int>> {
+    val listed = (feedPriority(context) + feedAccounts(context)).map { it.lowercase() }.toSet()
+    // Without accounts.json every account would look imported.
+    if (listed.isEmpty()) return emptyList()
+    val raw = feedPrefs(context).getString(FEED_TAGS_KEY, null) ?: return emptyList()
+    return try {
+        val obj = JSONObject(raw)
+        val out = mutableListOf<Pair<String, Int>>()
+        val names = obj.keys()
+        while (names.hasNext()) {
+            val name = names.next()
+            val lower = name.lowercase()
+            if (lower != "xsync" && lower != "priority" && lower !in listed) {
+                out.add(name to obj.optInt(name))
+            }
+        }
+        out.sortedBy { it.first.lowercase() }
+    } catch (e: Exception) {
+        emptyList()
+    }
+}
+
 object RaindropFeedSettings {
     fun show(context: Context) {
         val pad = (16 * context.resources.displayMetrics.density).toInt()
@@ -70,6 +97,7 @@ object RaindropFeedSettings {
                 prefs.edit()
                     .putString(FEED_TOKEN_KEY, tokenInput.text.toString().trim())
                     .putLong(FEED_CONFIG_TS_KEY, 0L) // re-download the lists on next open
+                    .putLong(FEED_TAGS_TS_KEY, 0L)
                     .apply()
                 Toast.makeText(context, "Saved", Toast.LENGTH_SHORT).show()
             }
