@@ -31,6 +31,8 @@ import org.json.JSONObject
  * "Random Imported", 5 random priority accounts, 5 random other accounts and 10 random imported
  * accounts (imported = an account tag that is not in accounts.json). The random picks stay the
  * same for 6 hours, then change. Each random shelf leaves out the account shelves of its own kind.
+ * "Random Videos" only uses accounts.json accounts and "Random Imported" only the others, so the
+ * two never share a video.
  */
 class RaindropFeedProvider : MainAPI() {
     override var mainUrl = "https://api.raindrop.io"
@@ -51,10 +53,7 @@ class RaindropFeedProvider : MainAPI() {
     private val searchPageSize = 50
     private val rotationMs = 6L * 60L * 60L * 1000L
 
-    // "Random Videos": up to 4 random pages of 50, mixed, 96 tiles shown (16 x 6).
     private val randomApiPageSize = 50 // Raindrop's maximum per request
-    private val randomApiPages = 4
-    private val randomSkipNewest = 100 // the Latest shelves are likely to show these
 
     private val token: String
         get() = CloudStreamApp.context
@@ -257,7 +256,7 @@ class RaindropFeedProvider : MainAPI() {
         val mutex = Mutex()
     }
 
-    private val randomVideos = RandomState(FEED_RANDOM_KEY)
+    private val randomVideos = RandomState("${FEED_RANDOM_KEY}_listed")
     private val randomImported = RandomState(FEED_IMPORTED_KEY)
 
     private suspend fun randomShelf(
@@ -282,8 +281,8 @@ class RaindropFeedProvider : MainAPI() {
         val saved = loadRandomSet(key, state.prefKey)
         val (items, complete) = when {
             saved.isNotEmpty() -> saved to true
-            state === randomImported -> buildImportedSet(key)
-            else -> buildRandomSet(key)
+            state === randomImported -> buildAccountSet(key, importedAccounts(), false)
+            else -> buildAccountSet(key, listedAccounts(), true)
         }
         if (complete && saved.isEmpty() && items.isNotEmpty()) {
             saveRandomSet(key, items, state.prefKey)
@@ -306,50 +305,41 @@ class RaindropFeedProvider : MainAPI() {
             null
         }
 
-    // Returns the videos, and whether every request worked. key = "random:<window>:<a,b,...>"
-    private suspend fun buildRandomSet(key: String): Pair<List<FeedItem>, Boolean> {
-        val parts = key.split(":", limit = 3)
-        val bucket = parts.getOrNull(1)?.toLongOrNull() ?: currentBucket()
-        val excluded = parts.getOrNull(2).orEmpty().split(",").filter { it.isNotBlank() }
-        val excludedLower = excluded.map { it.lowercase() }.toSet()
-        val search = (listOf("#$syncTag") + excluded.map { "-#$it" }).joinToString(" ")
+    private fun importedAccounts(): List<Pair<String, Int>> =
+        CloudStreamApp.context?.let { feedImported(it) }.orEmpty()
 
-        val total = fetchOrNull(search, 0, 1)?.count ?: return emptyList<FeedItem>() to false
-        if (total <= 0) return emptyList<FeedItem>() to true
-
-        // Skip the newest 100 only if a full shelf is still left after that.
-        val skip = if (total >= randomSkipNewest + pageSize * maxPages) randomSkipNewest else 0
-        val firstPage = skip / randomApiPageSize
-        val totalPages = (total - 1) / randomApiPageSize + 1
-        val random = kotlin.random.Random(bucket)
-        val pages = (firstPage until totalPages).shuffled(random).take(randomApiPages)
-
-        var complete = true
-        val found = mutableListOf<FeedItem>()
-        for (p in pages) {
-            val res = fetchOrNull(search, p, randomApiPageSize)
-            if (res == null) complete = false else found.addAll(res.items)
+    // The accounts.json accounts that have videos, with their counts.
+    private fun listedAccounts(): List<Pair<String, Int>> {
+        val ctx = CloudStreamApp.context ?: return emptyList()
+        val raw = feedPrefs(ctx).getString(FEED_TAGS_KEY, null) ?: return emptyList()
+        val listed = (feedPriority(ctx) + feedAccounts(ctx)).map { it.lowercase() }.toSet()
+        return try {
+            val obj = JSONObject(raw)
+            val out = mutableListOf<Pair<String, Int>>()
+            val names = obj.keys()
+            while (names.hasNext()) {
+                val name = names.next()
+                if (name.lowercase() in listed) out.add(name to obj.optInt(name))
+            }
+            out.sortedBy { it.first.lowercase() }
+        } catch (e: Exception) {
+            emptyList()
         }
-        val items = found
-            .distinctBy { it.id }
-            // Second check, in case Raindrop's search lets an excluded account through.
-            .filter { item -> item.tags.orEmpty().none { it.lowercase() in excludedLower } }
-            .shuffled(random)
-            .take(pageSize * maxPages)
-        return items to complete
     }
 
-    // Random Imported: picks imported accounts (bigger ones more often) and takes a random
-    // handful from each, so it only ever shows imported videos. Includes small accounts.
-    // key = "imported:<window>:<accounts on screen>"
-    private suspend fun buildImportedSet(key: String): Pair<List<FeedItem>, Boolean> {
-        val ctx = CloudStreamApp.context ?: return emptyList<FeedItem>() to false
+    // Both random shelves: picks accounts from its own group (bigger ones more often) and takes
+    // a random handful from each. key = "<shelf>:<window>:<accounts on screen>"
+    private suspend fun buildAccountSet(
+        key: String,
+        accounts: List<Pair<String, Int>>,
+        skipNewest: Boolean
+    ): Pair<List<FeedItem>, Boolean> {
         val parts = key.split(":", limit = 3)
         val bucket = parts.getOrNull(1)?.toLongOrNull() ?: currentBucket()
         val shown = parts.getOrNull(2).orEmpty().split(",").map { it.lowercase() }.toSet()
 
-        val all = feedImported(ctx).filter { it.second > 0 }
-        // If every imported account is already on screen, use them anyway.
+        val all = accounts.filter { it.second > 0 }
+        // If every account of the group is already on screen, use them anyway.
         val pool = all.filter { it.first.lowercase() !in shown }.ifEmpty { all }
         if (pool.isEmpty()) return emptyList<FeedItem>() to false
 
@@ -366,16 +356,21 @@ class RaindropFeedProvider : MainAPI() {
 
         var failures = 0
         var requests = 0
-        val found = mutableListOf<FeedItem>()
-        for ((account, count) in order) {
+        val found = LinkedHashMap<Long, FeedItem>()
+        // A second round fills the gap when there are few accounts or short pages.
+        for ((account, count) in order + order) {
             // At most 20 requests; stop early if Raindrop keeps refusing.
             if (found.size >= wanted || requests >= 20 || failures >= 3) break
             requests++
             val pages = (count - 1) / perAccount + 1
-            val res = fetchOrNull("#$syncTag #$account", random.nextInt(pages), perAccount)
-            if (res == null) failures++ else found.addAll(res.items)
+            // Random Videos skips each account's newest handful (the Latest shelves show those).
+            val first = if (skipNewest && pages > 2) 1 else 0
+            val res = fetchOrNull(
+                "#$syncTag #$account", first + random.nextInt(pages - first), perAccount
+            )
+            if (res == null) failures++ else res.items.forEach { found[it.id] = it }
         }
-        val items = found.distinctBy { it.id }.shuffled(random).take(wanted)
+        val items = found.values.toList().shuffled(random).take(wanted)
         return items to (failures == 0)
     }
 
