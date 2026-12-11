@@ -66,6 +66,7 @@ button.alt{background:transparent;color:var(--text);border:1px solid var(--line)
   <p class="muted">Share a post from X to this page, or paste a link here.</p>
   <input id="paste" type="text" placeholder="https://x.com/user/status/123">
   <button id="go">Look up</button>
+  <button class="alt" id="clip">Paste from clipboard</button>
 </section>
 </main>
 
@@ -187,7 +188,15 @@ button.alt{background:transparent;color:var(--text);border:1px solid var(--line)
     if(!store.get("token")){show("setup",true);return}
     show("setup",false);
     var m=findLink();
-    if(m)start(m);else show("empty",true);
+    if(m)start(m);else{show("empty",true);fromClip(true)}
+  }
+
+  function fromClip(quiet){
+    if(!navigator.clipboard||!navigator.clipboard.readText){return}
+    navigator.clipboard.readText().then(function(t){
+      var m=(t||"").match(RX);
+      if(m)start(m);
+    }).catch(function(){});
   }
 
   $("saveToken").onclick=function(){
@@ -198,6 +207,7 @@ button.alt{background:transparent;color:var(--text);border:1px solid var(--line)
   $("priority").onchange=function(){if(tweet)render()};
   $("auto").onchange=function(){store.set("auto",$("auto").checked?"1":"0")};
   $("save").onclick=function(){if(tweet)save()};
+  $("clip").onclick=function(){fromClip(false)};
   $("go").onclick=function(){var m=$("paste").value.match(RX);if(m)start(m)};
 
   if("serviceWorker" in navigator)navigator.serviceWorker.register("sw.js").catch(function(){});
