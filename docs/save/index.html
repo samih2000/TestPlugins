@@ -1,0 +1,208 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#181818">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<title>Save to Feed</title>
+<style>
+:root{color-scheme:dark light;--bg:#181818;--card:#222;--text:#eee;--muted:#999;--line:#333;--accent:#378add;--ok:#3fb67a;--bad:#e5645f}
+@media (prefers-color-scheme:light){:root{--bg:#f6f6f4;--card:#fff;--text:#1a1a1a;--muted:#666;--line:#ddd}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:16px/1.5 system-ui,sans-serif;padding:16px}
+main{max-width:480px;margin:0 auto}
+h1{font-size:20px;font-weight:500;margin:8px 0 16px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;margin-bottom:12px}
+.row{display:flex;gap:12px}
+.thumb{width:84px;height:84px;border-radius:8px;background:var(--line);object-fit:cover;flex:none}
+.who{font-weight:500;margin:0}
+.txt{margin:2px 0 0;color:var(--muted);font-size:14px;overflow-wrap:anywhere}
+.chips{display:flex;gap:6px;flex-wrap:wrap;margin:10px 0}
+.chip{font-size:12px;padding:2px 10px;border-radius:8px;background:var(--line)}
+label.chk{display:flex;align-items:center;gap:10px;margin:8px 0;font-size:15px}
+input[type=checkbox]{width:20px;height:20px}
+input[type=text],input[type=password]{width:100%;padding:10px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--text);font-size:16px}
+button{width:100%;padding:12px;border-radius:10px;border:0;background:var(--accent);color:#fff;font-size:16px;font-weight:500;margin-top:8px}
+button.alt{background:transparent;color:var(--text);border:1px solid var(--line)}
+.status{margin:10px 0 0;font-size:15px}
+.ok{color:var(--ok)}.bad{color:var(--bad)}.muted{color:var(--muted);font-size:13px}
+.hidden{display:none}
+</style>
+</head>
+<body>
+<main>
+<h1>Save to Feed</h1>
+
+<section id="setup" class="card hidden">
+  <p class="who">Raindrop token</p>
+  <p class="muted">Stored only in this browser. Create a test token at app.raindrop.io/settings/integrations.</p>
+  <input id="token" type="password" placeholder="Paste your token" autocomplete="off">
+  <button id="saveToken">Save token</button>
+</section>
+
+<section id="main" class="hidden">
+  <div class="card" id="preview">
+    <div class="row">
+      <img id="thumb" class="thumb" alt="">
+      <div style="min-width:0">
+        <p class="who" id="who">Looking up post…</p>
+        <p class="txt" id="text"></p>
+        <p class="muted" id="found"></p>
+      </div>
+    </div>
+    <div class="chips" id="chips"></div>
+    <label class="chk"><input type="checkbox" id="priority"> Priority</label>
+    <label class="chk"><input type="checkbox" id="auto"> Save automatically next time</label>
+    <button id="save">Save to Raindrop</button>
+    <p class="status" id="status" role="status"></p>
+  </div>
+  <button class="alt" id="changeToken">Change token</button>
+</section>
+
+<section id="empty" class="card hidden">
+  <p class="who">No post link found</p>
+  <p class="muted">Share a post from X to this page, or paste a link here.</p>
+  <input id="paste" type="text" placeholder="https://x.com/user/status/123">
+  <button id="go">Look up</button>
+</section>
+</main>
+
+<script>
+(function(){
+  var $=function(id){return document.getElementById(id)};
+  var store={
+    get:function(k){try{return localStorage.getItem(k)||""}catch(e){return ""}},
+    set:function(k,v){try{localStorage.setItem(k,v)}catch(e){}}
+  };
+  var RX=/(?:x|twitter|vxtwitter|fxtwitter|fixupx|fixvx)\.com\/([^\/?#\s]+)\/status\/(\d+)/i;
+  var tweet=null;
+
+  function show(id,on){$(id).classList.toggle("hidden",!on)}
+  function say(msg,cls){var s=$("status");s.textContent=msg;s.className="status "+(cls||"")}
+
+  function findLink(){
+    var p=new URLSearchParams(location.search);
+    var blob=[p.get("url"),p.get("text"),p.get("title"),p.get("link")].join(" ");
+    return RX.test(blob)?blob.match(RX):null;
+  }
+
+  function fetchJson(url){
+    var c=new AbortController();
+    var t=setTimeout(function(){c.abort()},10000);
+    return fetch(url,{signal:c.signal}).then(function(r){clearTimeout(t);return r.ok?r.json():null}).catch(function(){clearTimeout(t);return null});
+  }
+
+  function fromFx(j){
+    var tw=j&&j.tweet;if(!tw)return null;
+    var vids=((tw.media&&tw.media.videos)||[]).filter(function(v){return v.url});
+    var thumb=null;
+    vids.forEach(function(v){thumb=thumb||v.thumbnail_url});
+    if(!thumb&&tw.media&&tw.media.photos&&tw.media.photos[0])thumb=tw.media.photos[0].url;
+    return {text:tw.text||"",videos:vids.map(function(v){return v.url}),thumb:thumb,user:tw.author&&tw.author.screen_name};
+  }
+  function fromVx(j){
+    if(!j)return null;
+    var m=(j.media_extended||[]);
+    var vids=m.filter(function(x){return(x.type==="video"||x.type==="gif")&&x.url}).map(function(x){return x.url});
+    var thumb=null;m.forEach(function(x){thumb=thumb||x.thumbnail_url});
+    return {text:j.text||"",videos:vids,thumb:thumb,user:j.user_screen_name};
+  }
+
+  function lookup(user,id){
+    return fetchJson("https://api.fxtwitter.com/"+user+"/status/"+id).then(function(j){
+      var r=fromFx(j);
+      if(r&&r.videos.length)return r;
+      return fetchJson("https://api.vxtwitter.com/"+user+"/status/"+id).then(function(j2){
+        var r2=fromVx(j2);
+        if(r2&&r2.videos.length)return r2;
+        return r||r2;
+      });
+    });
+  }
+
+  function render(){
+    $("who").textContent="@"+tweet.user;
+    $("text").textContent=tweet.text||"";
+    if(tweet.thumb){$("thumb").src=tweet.thumb}
+    $("found").textContent=tweet.videos.length?(tweet.videos.length===1?"Video found":tweet.videos.length+" videos found"):"No video found, it will still be saved";
+    var chips=$("chips");chips.textContent="";
+    [tweet.user,"xsync"].concat($("priority").checked?["priority"]:[]).forEach(function(t){
+      var s=document.createElement("span");s.className="chip";s.textContent=t;chips.appendChild(s);
+    });
+  }
+
+  function auth(){return{Authorization:"Bearer "+store.get("token")}}
+
+  function alreadySaved(id){
+    return fetch("https://api.raindrop.io/rest/v1/raindrops/0?perpage=5&search="+encodeURIComponent(id),{headers:auth()})
+      .then(function(r){if(r.status===401)throw new Error("Token rejected");return r.ok?r.json():null})
+      .then(function(j){return !!(j&&j.items&&j.items.some(function(i){return(i.link||"").indexOf("status/"+id)>-1}))});
+  }
+
+  function save(){
+    var btn=$("save");btn.disabled=true;say("Saving…","muted");
+    alreadySaved(tweet.id).then(function(dup){
+      if(dup){say("Already in Raindrop","ok");btn.disabled=false;return}
+      var text=tweet.text.replace(/https?:\/\/\S+/g,"").replace(/\s+/g," ").trim();
+      var tags=[tweet.user,"xsync"];if($("priority").checked)tags.push("priority");
+      var item={
+        link:"https://x.com/"+tweet.user+"/status/"+tweet.id,
+        title:(text.length>80?text.slice(0,80)+"…":text)||"@"+tweet.user,
+        excerpt:text,
+        note:tweet.videos.join("\n"),
+        tags:tags
+      };
+      if(tweet.thumb)item.cover=tweet.thumb;
+      return fetch("https://api.raindrop.io/rest/v1/raindrop",{
+        method:"POST",
+        headers:Object.assign({"Content-Type":"application/json"},auth()),
+        body:JSON.stringify(item)
+      }).then(function(r){
+        if(r.status===401)throw new Error("Token rejected");
+        if(!r.ok)throw new Error("Raindrop answered "+r.status);
+        say("Saved to Raindrop","ok");btn.textContent="Saved";
+        setTimeout(function(){try{window.close()}catch(e){}},1200);
+      });
+    }).catch(function(e){
+      say((e&&e.message)||"Couldn't save. Check your connection and try again.","bad");
+      btn.disabled=false;
+    });
+  }
+
+  function start(m){
+    tweet={user:m[1],id:m[2],text:"",videos:[],thumb:null};
+    show("empty",false);show("main",true);
+    $("auto").checked=store.get("auto")==="1";
+    lookup(m[1],m[2]).then(function(r){
+      if(r){tweet.text=r.text;tweet.videos=r.videos;tweet.thumb=r.thumb;if(r.user)tweet.user=r.user}
+      else{$("found").textContent="Lookup failed, it will be saved without a video"}
+      render();
+      if($("auto").checked&&r&&r.videos.length)save();
+    });
+  }
+
+  function init(){
+    if(!store.get("token")){show("setup",true);return}
+    show("setup",false);
+    var m=findLink();
+    if(m)start(m);else show("empty",true);
+  }
+
+  $("saveToken").onclick=function(){
+    var v=$("token").value.trim();if(!v)return;
+    store.set("token",v);$("token").value="";init();
+  };
+  $("changeToken").onclick=function(){store.set("token","");show("main",false);show("setup",true)};
+  $("priority").onchange=function(){if(tweet)render()};
+  $("auto").onchange=function(){store.set("auto",$("auto").checked?"1":"0")};
+  $("save").onclick=function(){if(tweet)save()};
+  $("go").onclick=function(){var m=$("paste").value.match(RX);if(m)start(m)};
+
+  if("serviceWorker" in navigator)navigator.serviceWorker.register("sw.js").catch(function(){});
+  init();
+})();
+</script>
+</body>
+</html>
